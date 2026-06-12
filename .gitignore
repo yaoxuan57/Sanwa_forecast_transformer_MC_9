@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Excel lock files
+~$*
+
+# Presentations (local only)
+*.pptx
+*.ppt
+*.pth
+*.xlsx
+
+# --- Local data (never push Excel, CSV splits, or anything under data/) ---
+data/**
+!data/.gitkeep
+
+# --- Generated plots & training runs ---
+outputs/
+outputs_*/
+deployment/outputs/*.json
+!deployment/outputs/.gitkeep
+deployment_testing_on_new_data/outputs/**
+!deployment_testing_on_new_data/outputs/.gitkeep
+trial_*_job*/
+trial_*_local/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

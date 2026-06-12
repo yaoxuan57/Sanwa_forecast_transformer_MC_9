@@ -1,0 +1,9 @@
+{
+  "model_dir": "models/injection_time.pth",
+  "data": "data/deployment_testing_golden_format.xlsx",
+  "output_dir": "outputs/injection_time",
+  "test_window_stride": 50,
+  "target_smoothing_window": 150,
+  "max_consecutive_timestamp_gap_seconds": 300,
+  "plot_artifact_limit": null
+}
