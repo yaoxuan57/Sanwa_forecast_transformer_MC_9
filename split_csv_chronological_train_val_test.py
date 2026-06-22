@@ -20,7 +20,7 @@ from forecast_sweep_common import parse_timestamp_series  # noqa: E402
 
 def main() -> None:
     p = argparse.ArgumentParser(
-        description="Sort by TIMESTAMP and split rows into train/val/test CSVs (default 60/20/20)."
+        description="Sort by timestamp and split rows into train/val/test CSVs (default 60/20/20)."
     )
     p.add_argument("--input", "-i", type=Path, required=True, help="Source CSV path.")
     p.add_argument(
@@ -33,7 +33,18 @@ def main() -> None:
     p.add_argument("--train-ratio", type=float, default=0.6)
     p.add_argument("--val-ratio", type=float, default=0.2)
     p.add_argument("--test-ratio", type=float, default=0.2)
-    p.add_argument("--timestamp-column", type=str, default="TIMESTAMP")
+    p.add_argument(
+        "--timestamp-column",
+        type=str,
+        default="TIMESTAMP",
+        help="Timestamp column in source CSV (written as --timestamp-output-column in outputs).",
+    )
+    p.add_argument(
+        "--timestamp-output-column",
+        type=str,
+        default="TIMESTAMP",
+        help="Column name for timestamps in output CSVs (training scripts expect TIMESTAMP).",
+    )
     args = p.parse_args()
 
     inp = args.input.expanduser().resolve()
@@ -50,7 +61,9 @@ def main() -> None:
 
     df = df.copy()
     df[args.timestamp_column] = parse_timestamp_series(df[args.timestamp_column], str(inp))
-    df = df.sort_values(args.timestamp_column).reset_index(drop=True)
+    df = df.sort_values(args.timestamp_column, kind="mergesort").reset_index(drop=True)
+    if args.timestamp_column != args.timestamp_output_column:
+        df = df.rename(columns={args.timestamp_column: args.timestamp_output_column})
 
     n = len(df)
     if n < 3:
@@ -65,6 +78,7 @@ def main() -> None:
             "Adjust ratios or use more rows."
         )
 
+    ts_col = args.timestamp_output_column
     train_df = df.iloc[:n_train].copy()
     val_df = df.iloc[n_train : n_train + n_val].copy()
     test_df = df.iloc[n_train + n_val :].copy()
@@ -82,7 +96,8 @@ def main() -> None:
     manifest = {
         "source_csv": str(inp),
         "out_dir": str(out_dir),
-        "timestamp_column": args.timestamp_column,
+        "timestamp_column_source": args.timestamp_column,
+        "timestamp_column_output": ts_col,
         "train_ratio": args.train_ratio,
         "val_ratio": args.val_ratio,
         "test_ratio": args.test_ratio,
@@ -91,16 +106,16 @@ def main() -> None:
         "val_rows": n_val,
         "test_rows": n_test,
         "train_time_range": [
-            str(train_df[args.timestamp_column].iloc[0]),
-            str(train_df[args.timestamp_column].iloc[-1]),
+            str(train_df[ts_col].iloc[0]),
+            str(train_df[ts_col].iloc[-1]),
         ],
         "val_time_range": [
-            str(val_df[args.timestamp_column].iloc[0]),
-            str(val_df[args.timestamp_column].iloc[-1]),
+            str(val_df[ts_col].iloc[0]),
+            str(val_df[ts_col].iloc[-1]),
         ],
         "test_time_range": [
-            str(test_df[args.timestamp_column].iloc[0]),
-            str(test_df[args.timestamp_column].iloc[-1]),
+            str(test_df[ts_col].iloc[0]),
+            str(test_df[ts_col].iloc[-1]),
         ],
         "files": {
             "train": str(train_path),

@@ -2,6 +2,7 @@ import copy
 import json
 import os
 import random
+import re
 from typing import Callable, Dict, Optional, Set, Tuple
 
 import matplotlib
@@ -491,13 +492,77 @@ def horizon_phase_ranges_csv_string(ranges: list) -> str:
     return ";".join(parts)
 
 
+_MMSS_TIMESTAMP_RE = re.compile(r"^\d+:\d+(?:\.\d+)?$")
+
+
+def _looks_like_mmss_timestamps(series: pd.Series) -> bool:
+    raw = series.dropna().astype(str).str.strip()
+    if raw.empty:
+        return False
+    return float(raw.str.match(_MMSS_TIMESTAMP_RE).mean()) >= 0.9
+
+
+def parse_mmss_chronological_timestamps(
+    series: pd.Series,
+    base: Optional[pd.Timestamp] = None,
+) -> pd.Series:
+    """Parse minute:second strings (e.g. ``41:52.0``) into monotonic datetimes.
+
+    Assumes rows are already in chronological file order. When the clock wraps
+    (e.g. ``43:03`` → ``00:12``), a 3600-second offset is applied.
+    """
+    if base is None:
+        base = pd.Timestamp("2000-01-01")
+
+    cumulative: list[float] = []
+    total = 0.0
+    prev_clock: Optional[float] = None
+    for val in series:
+        if pd.isna(val):
+            cumulative.append(np.nan)
+            prev_clock = None
+            continue
+        text = str(val).strip()
+        if not text or text.lower() == "nan":
+            cumulative.append(np.nan)
+            prev_clock = None
+            continue
+        if not _MMSS_TIMESTAMP_RE.match(text):
+            cumulative.append(np.nan)
+            prev_clock = None
+            continue
+        mins_s, secs_s = text.split(":", 1)
+        clock = int(float(mins_s)) * 60.0 + float(secs_s)
+        if prev_clock is not None:
+            delta = clock - prev_clock
+            if delta < 0:
+                delta += 3600.0
+            total += delta
+        prev_clock = clock
+        cumulative.append(total)
+
+    return base + pd.to_timedelta(cumulative, unit="s")
+
+
 def parse_timestamp_series(series: pd.Series, name: str) -> pd.Series:
     """Parse TIMESTAMP the same way as ``plot_data_acceleration_rms_interactive_clean.ipynb`` (Excel-aligned).
 
     Primary path: ``dayfirst=True, format="mixed"``. Remaining NaT rows fall back to strict
     ISO and other formats so training scripts keep working on edge-case strings.
+    Sanwa CSV exports with ``create_time`` as ``MM:SS`` (minutes can exceed 59) are supported.
     """
     raw = series.astype(str).str.strip()
+    if _looks_like_mmss_timestamps(series):
+        parsed = parse_mmss_chronological_timestamps(series)
+        remaining_bad = parsed.isna()
+        if remaining_bad.any():
+            bad_examples = raw.loc[remaining_bad].head(5).tolist()
+            raise ValueError(
+                f"Failed to parse some MM:SS TIMESTAMP values in {name}. "
+                f"Examples: {bad_examples}"
+            )
+        return parsed
+
     parsed = pd.to_datetime(raw, dayfirst=True, format="mixed", errors="coerce")
 
     mask = parsed.isna()

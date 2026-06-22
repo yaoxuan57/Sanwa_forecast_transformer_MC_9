@@ -119,20 +119,20 @@ fi
 # Option B — three files: TRAIN_CSV + VAL_CSV + TEST_CSV (explicit paths or from pre-split below).
 #
 # Option C — chronological row split saved to disk, then Option B:
-#   Sanwa (default): Excel in data/ → train/val/test CSVs (sorted oldest→newest by immac.create_time):
+#   Default: CSV in data/ → train/val/test CSVs (sorted oldest→newest by create_time):
 #        sbatch run_transformer_tuning.sbatch
-#      Override file: sbatch --export=ALL,SPLIT_SOURCE_XLSX=data/my.xlsx run_transformer_tuning.sbatch
-#   Legacy CSV: sbatch --export=ALL,SPLIT_SOURCE_CSV=data/your.csv,SPLIT_SOURCE_XLSX= run_transformer_tuning.sbatch
+#   Excel instead: sbatch --export=ALL,SPLIT_SOURCE_XLSX=data/my.xlsx,SPLIT_SOURCE_CSV= run_transformer_tuning.sbatch
+#   Other CSV: sbatch --export=ALL,SPLIT_SOURCE_CSV=data/your.csv,SPLIT_SOURCE_XLSX= run_transformer_tuning.sbatch
 #      Optional: SPLIT_OUT_DIR=... (default: <repo>/data/splits/<stem>_r0.6_0.2_0.2/)
 #      Optional ratios: CHRONO_TRAIN_RATIO, CHRONO_VAL_RATIO, CHRONO_TEST_RATIO (default 0.6 / 0.2 / 0.2)
 SPLIT_SOURCE_XLSX=${SPLIT_SOURCE_XLSX:-}
-SPLIT_SOURCE_CSV=${SPLIT_SOURCE_CSV:-}
+SPLIT_SOURCE_CSV=${SPLIT_SOURCE_CSV:-data/100T-9 History Data_YX.csv}
 SPLIT_OUT_DIR=${SPLIT_OUT_DIR:-}
 EXCEL_SHEET_NAME=${EXCEL_SHEET_NAME:-0}
 CHRONO_TRAIN_RATIO=${CHRONO_TRAIN_RATIO:-0.6}
 CHRONO_VAL_RATIO=${CHRONO_VAL_RATIO:-0.2}
 CHRONO_TEST_RATIO=${CHRONO_TEST_RATIO:-0.2}
-TIMESTAMP_COLUMN=${TIMESTAMP_COLUMN:-immac.create_time}
+TIMESTAMP_COLUMN=${TIMESTAMP_COLUMN:-create_time}
 
 # Project root (must contain train_transformer_sweep.py, split_csv_chronological_train_val_test.py, etc.).
 # On Slurm the *copy* of this script often lives under .../spool/jobNNNN/ — dirname(BASH_SOURCE) is NOT your repo.
@@ -187,6 +187,10 @@ if [ -z "${SPLIT_SOURCE_XLSX}" ] && [ -z "${SPLIT_SOURCE_CSV}" ] && [ -z "${SPLI
   fi
 fi
 
+if [ -n "${SPLIT_SOURCE_CSV}" ]; then
+  echo "CSV split source: ${SPLIT_SOURCE_CSV} (timestamp column: ${TIMESTAMP_COLUMN})"
+fi
+
 if [ -n "${SPLIT_SOURCE_XLSX}" ]; then
   if [ -z "${SPLIT_OUT_DIR}" ]; then
     _split_base="$(basename "${SPLIT_SOURCE_XLSX}" .xlsx)"
@@ -214,6 +218,8 @@ elif [ -n "${SPLIT_SOURCE_CSV}" ]; then
   python -u "${SCRIPT_DIR}/split_csv_chronological_train_val_test.py" \
     --input "${SPLIT_SOURCE_CSV}" \
     --out-dir "${SPLIT_OUT_DIR}" \
+    --timestamp-column "${TIMESTAMP_COLUMN}" \
+    --timestamp-output-column TIMESTAMP \
     --train-ratio "${CHRONO_TRAIN_RATIO}" \
     --val-ratio "${CHRONO_VAL_RATIO}" \
     --test-ratio "${CHRONO_TEST_RATIO}"
