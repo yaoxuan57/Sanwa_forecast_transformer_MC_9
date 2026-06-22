@@ -17,6 +17,7 @@ venv/
 *.ppt
 *.pth
 *.xlsx
+*.csv
 
 # --- Local data (never push Excel, CSV splits, or anything under data/) ---
 data/**
