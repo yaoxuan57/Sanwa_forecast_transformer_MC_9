@@ -22,7 +22,7 @@ def parse_args():
         "--data",
         "-d",
         type=Path,
-        default=TEST_ROOT / "data" / "deployment_testing_golden_format.xlsx",
+        default=TEST_ROOT / "data" / "machine_parameters_from_16Jun2026_MC9_golden.xlsx",
     )
     p.add_argument("--models-dir", type=Path, default=TEST_ROOT / "models")
     p.add_argument("--output-dir", type=Path, default=TEST_ROOT / "outputs")

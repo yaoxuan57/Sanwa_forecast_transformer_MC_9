@@ -1,0 +1,7 @@
+{
+  "model_dir": "models/injection_time.pth",
+  "data": "data/deployment_inference_data.xlsx",
+  "output_json": "outputs/injection_time_forecasts.json",
+  "test_window_stride": 50,
+  "timestamp_column_excel": "immac.create_time"
+}

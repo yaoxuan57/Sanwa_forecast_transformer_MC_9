@@ -75,6 +75,13 @@ def main() -> None:
             value_column=target,
             target_smoothing_window=args.target_smoothing_window,
         )
+        summary = payload.get("summary") or {}
+        if summary.get("accuracy_warning"):
+            for line in str(summary["accuracy_warning"]).splitlines():
+                print(f"  {line}")
+        elif summary.get("input_all_inside_training_range"):
+            pct = summary.get("training_range_coverage_percent", 99)
+            print(f"  Input within training {pct}% range.")
         print(f"  -> {len(payload['forecasts'])} windows -> {out_json}\n")
 
     print(f"Done. {len(checkpoints)} JSON files in {out_dir}")

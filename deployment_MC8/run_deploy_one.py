@@ -43,6 +43,25 @@ def parse_args():
     p.add_argument("--test-window-stride", type=int, default=None)
     p.add_argument("--target-smoothing-window", type=int, default=None)
     p.add_argument("--timestamp-column-excel", type=str, default="immac.create_time")
+    p.add_argument(
+        "--plots",
+        dest="save_plots",
+        action="store_true",
+        help="Write interactive HTML plot (input raw/smoothed + forecast smoothed/fluctuated).",
+    )
+    p.add_argument(
+        "--no-plots",
+        dest="save_plots",
+        action="store_false",
+        help="Skip HTML plot (default).",
+    )
+    p.set_defaults(save_plots=False)
+    p.add_argument(
+        "--plot-path",
+        type=Path,
+        default=None,
+        help="HTML path (default: alongside JSON as <stem>_plot.html).",
+    )
     return p.parse_args()
 
 
@@ -63,6 +82,7 @@ def main() -> None:
     print(f"Model:  {model_path}")
     print(f"Data:   {args.data}")
     print(f"Out:    {out}")
+    print(f"Plots:  {'on' if args.save_plots else 'off'}")
 
     payload = run_inference(
         model_path,
@@ -74,10 +94,16 @@ def main() -> None:
         timestamp_column_excel=args.timestamp_column_excel,
         value_column=target,
         target_smoothing_window=args.target_smoothing_window,
+        save_plots=args.save_plots,
+        plot_path=args.plot_path,
     )
     print(f"Wrote {len(payload['forecasts'])} windows to {out}")
+    if payload["summary"].get("accuracy_warning"):
+        print(payload["summary"]["accuracy_warning"])
     if payload["summary"].get("metrics"):
         print("Metrics:", payload["summary"]["metrics"])
+    for pth in payload["summary"].get("plot_paths") or []:
+        print(f"Plot: {pth}")
 
 
 if __name__ == "__main__":

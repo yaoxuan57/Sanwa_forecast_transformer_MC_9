@@ -28,7 +28,8 @@ else
   _UNIFORM_FLAGS="--no-require-uniform-timestep"
 fi
 # Sequence lengths for time-series forecasting (input = past, output = future horizon).
-INPUT_LEN=${INPUT_LEN:-150}
+# Raw signals (no pre-smoothing): short context 100 → horizon 50.
+INPUT_LEN=${INPUT_LEN:-100}
 PRED_LEN=${PRED_LEN:-50}
 TRAIN_WINDOW_STRIDE=${TRAIN_WINDOW_STRIDE:-1}
 VAL_WINDOW_STRIDE=${VAL_WINDOW_STRIDE:-50}
@@ -83,9 +84,9 @@ else
 fi
 
 # Pre-split causal smoothing on --value-column: trailing MA on each train/val/test CSV after chronological split (no centered MA).
-# Rolling-window PNGs plot that smoothed history/actual; predictions are raw model outputs unless --pred-smoothing-window>1.
-# Example: sbatch --export=ALL,TARGET_SMOOTHING_WINDOW=1 run_transformer_tuning.sbatch  # off
-TARGET_SMOOTHING_WINDOW=${TARGET_SMOOTHING_WINDOW:-150}
+# Default OFF (1) so the transformer sees raw signals. Restore old behavior with TARGET_SMOOTHING_WINDOW=150.
+# Example: sbatch --export=ALL,TARGET_SMOOTHING_WINDOW=150 run_transformer_tuning.sbatch
+TARGET_SMOOTHING_WINDOW=${TARGET_SMOOTHING_WINDOW:-1}
 TARGET_SMOOTH_FLAGS=()
 if [ "${TARGET_SMOOTHING_WINDOW}" -gt 1 ] 2>/dev/null; then
   TARGET_SMOOTH_FLAGS=(--target-smoothing-window "${TARGET_SMOOTHING_WINDOW}")
@@ -126,7 +127,7 @@ fi
 #      Optional: SPLIT_OUT_DIR=... (default: <repo>/data/splits/<stem>_r0.6_0.2_0.2/)
 #      Optional ratios: CHRONO_TRAIN_RATIO, CHRONO_VAL_RATIO, CHRONO_TEST_RATIO (default 0.6 / 0.2 / 0.2)
 SPLIT_SOURCE_XLSX=${SPLIT_SOURCE_XLSX:-}
-SPLIT_SOURCE_CSV=${SPLIT_SOURCE_CSV:-data/100T-9 History Data_YX.csv}
+SPLIT_SOURCE_CSV=${SPLIT_SOURCE_CSV:-data/100T-9_History_Data_YX.csv}
 SPLIT_OUT_DIR=${SPLIT_OUT_DIR:-}
 EXCEL_SHEET_NAME=${EXCEL_SHEET_NAME:-0}
 CHRONO_TRAIN_RATIO=${CHRONO_TRAIN_RATIO:-0.6}

@@ -33,6 +33,9 @@ from forecast_sweep_common import (
 # Matches run_transformer_tuning.sbatch defaults when best_config.json is not bundled.
 DEFAULT_TARGET_SMOOTHING_WINDOW = 150
 DEFAULT_MAX_GAP_SECONDS = 300.0
+# Central training band: mean ± z·std ≈ 99% of data if roughly normal (P0.5–P99.5 → z≈2.576).
+TRAINING_RANGE_COVERAGE_PCT = 99
+TRAINING_RANGE_Z = 2.576
 
 
 @dataclass
@@ -271,6 +274,98 @@ def preprocess_series(
     return feat_norm, target_norm, df["TIMESTAMP"], np.asarray(feature_cols)
 
 
+def assess_training_range_column(
+    values: np.ndarray,
+    train_mean: float,
+    train_std: float,
+    *,
+    z: float = TRAINING_RANGE_Z,
+    coverage_percent: int = TRAINING_RANGE_COVERAGE_PCT,
+) -> Dict[str, Any]:
+    """Check whether input values fall within the central training band (mean ± z·std)."""
+    vals = np.asarray(values, dtype=np.float64)
+    lo = float(train_mean - z * train_std)
+    hi = float(train_mean + z * train_std)
+    in_range = (vals >= lo) & (vals <= hi)
+    outside_idx = np.flatnonzero(~in_range).astype(int).tolist()
+    return {
+        "range_low": _json_float(lo),
+        "range_high": _json_float(hi),
+        "train_mean": _json_float(train_mean),
+        "train_std": _json_float(train_std),
+        "z_score": float(z),
+        "coverage_percent": int(coverage_percent),
+        "coverage_note": f"~{coverage_percent}% of training data if approximately normal",
+        "n_points": int(vals.size),
+        "n_outside_range": int((~in_range).sum()),
+        "pct_inside_range": _json_float(100.0 * float(in_range.mean()) if vals.size else 100.0),
+        "all_inside_range": bool(in_range.all()) if vals.size else True,
+        "input_min": _json_float(vals.min()) if vals.size else None,
+        "input_max": _json_float(vals.max()) if vals.size else None,
+        "outside_row_indices": outside_idx[:20],
+    }
+
+
+def build_input_range_check(
+    physical_input: np.ndarray,
+    feature_columns: Sequence[str],
+    feat_mean: np.ndarray,
+    feat_std: np.ndarray,
+    *,
+    value_column: str,
+) -> Dict[str, Any]:
+    """Per-feature and overall central training-range check on the deploy input window."""
+    per_feature: Dict[str, Any] = {}
+    for j, col in enumerate(feature_columns):
+        per_feature[col] = assess_training_range_column(
+            physical_input[:, j],
+            float(feat_mean[j]),
+            float(feat_std[j]),
+        )
+
+    target_check = per_feature.get(value_column) or next(iter(per_feature.values()))
+    all_inside = all(v["all_inside_range"] for v in per_feature.values())
+    any_outside = not all_inside
+
+    lines: List[str] = []
+    if any_outside:
+        lines.append(
+            "Prediction might not be accurate: input value(s) outside training "
+            f"{TRAINING_RANGE_COVERAGE_PCT}% range "
+            f"(mean ± {TRAINING_RANGE_Z}σ)."
+        )
+        for col, chk in per_feature.items():
+            if chk["all_inside_range"]:
+                continue
+            lines.append(
+                f"  {col}: input [{chk['input_min']}, {chk['input_max']}] "
+                f"vs training range [{chk['range_low']}, {chk['range_high']}] "
+                f"({chk['n_outside_range']}/{chk['n_points']} points outside)"
+            )
+
+    return {
+        "coverage_percent": TRAINING_RANGE_COVERAGE_PCT,
+        "all_inside_range": all_inside,
+        "accuracy_warning": "\n".join(lines) if lines else None,
+        "primary_target_column": value_column,
+        "target_column_check": target_check,
+        "per_feature": per_feature,
+    }
+
+
+def print_input_range_warnings(range_check: Dict[str, Any], target_column: str) -> None:
+    if range_check.get("all_inside_range"):
+        chk = range_check["target_column_check"]
+        pct = range_check.get("coverage_percent", TRAINING_RANGE_COVERAGE_PCT)
+        print(
+            f"Input range OK [{target_column}]: all {chk['n_points']} points within "
+            f"training {pct}% range [{chk['range_low']}, {chk['range_high']}]"
+        )
+        return
+    print(f"WARNING [{target_column}]:")
+    print(range_check["accuracy_warning"])
+
+
 def trim_deploy_to_input_rows(df: pd.DataFrame, input_len: int) -> pd.DataFrame:
     """Live deploy: use at most the last ``input_len`` rows (exactly 150 for default model)."""
     n = len(df)
@@ -417,6 +512,16 @@ def run_inference(
     settings.feature_columns = list(feature_cols_resolved)
     input_dim = len(feature_cols_resolved)
 
+    physical_input = feat_norm.astype(np.float64) * feat_std + feat_mean
+    input_range_check = build_input_range_check(
+        physical_input,
+        settings.feature_columns,
+        feat_mean,
+        feat_std,
+        value_column=settings.value_column,
+    )
+    print_input_range_warnings(input_range_check, settings.value_column)
+
     # Live deploy: use last input_len rows as-is (no sliding windows / no gap filter).
     starts = np.array([0], dtype=np.int64)
 
@@ -456,6 +561,7 @@ def run_inference(
         starts,
         settings,
         fq,
+        input_range_check=input_range_check,
     )
 
     metrics = None
@@ -493,12 +599,16 @@ def run_inference(
                 "feature_mean": feat_mean.tolist(),
                 "feature_std": feat_std.tolist(),
             },
+            "input_range_check": input_range_check,
         },
         "summary": {
             "n_rows": int(len(df)),
             "n_rows_in_file_before_trim": int(n_rows_raw),
             "n_windows": 1,
             "metrics": metrics,
+            "input_all_inside_training_range": input_range_check["all_inside_range"],
+            "training_range_coverage_percent": TRAINING_RANGE_COVERAGE_PCT,
+            "accuracy_warning": input_range_check.get("accuracy_warning"),
         },
         "forecasts": forecasts,
     }
@@ -518,6 +628,7 @@ def _build_forecast_records(
     starts: np.ndarray,
     settings: DeploySettings,
     forecast_quantiles: Optional[Sequence[float]],
+    input_range_check: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     records: List[Dict[str, Any]] = []
     input_len = settings.input_len
@@ -548,6 +659,8 @@ def _build_forecast_records(
             "forecast_origin_timestamp": origin_ts,
             "steps": steps,
         }
+        if input_range_check is not None:
+            rec["input_range_check"] = input_range_check
         if forecast_quantiles and preds_q is not None:
             mi = median_quantile_index(forecast_quantiles)
             rec["predicted_median_quantile"] = float(forecast_quantiles[mi])
