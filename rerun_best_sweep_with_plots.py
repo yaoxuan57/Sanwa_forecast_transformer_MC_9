@@ -277,6 +277,18 @@ def main():
 
     if args.save_stitched_test_html or bool(best_config.get("save_stitched_test_html")):
         cmd.append("--save-stitched-test-html")
+        if bool(best_config.get("stitched_ridge_variance", True)):
+            cmd.append("--stitched-ridge-variance")
+            if best_config.get("ridge_residual_lookback") is not None:
+                cmd.extend(["--ridge-residual-lookback", str(best_config["ridge_residual_lookback"])])
+            if best_config.get("ridge_level_window") is not None:
+                cmd.extend(["--ridge-level-window", str(best_config["ridge_level_window"])])
+            if best_config.get("ridge_alpha") is not None:
+                cmd.extend(["--ridge-alpha", str(best_config["ridge_alpha"])])
+            scale_max = best_config.get("ridge_scale_max", 2.0)
+            cmd.extend(["--ridge-scale-max", str(scale_max)])
+        else:
+            cmd.append("--no-stitched-ridge-variance")
 
     rolling_limit = args.rolling_window_artifact_limit
     if rolling_limit is None:

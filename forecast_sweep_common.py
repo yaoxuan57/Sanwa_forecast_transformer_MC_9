@@ -3,6 +3,7 @@ import json
 import os
 import random
 import re
+import warnings
 from typing import Callable, Dict, Optional, Set, Tuple
 
 import matplotlib
@@ -173,7 +174,7 @@ def add_common_args(parser, default_output_dir: str, default_checkpoint_name: st
         action="store_true",
         help="If set, write rolling_window_forecasts/stitched_test_forecast.html: interactive Plotly figure "
         "with the first test window's actual input context, then all test horizons on real timestamps "
-        "(median, optional quantile band, actual target). Requires plotly (pip install plotly).",
+        "(median, optional quantile band, actual target, optional Ridge variance-match). Requires plotly.",
     )
     parser.add_argument(
         "--no-save-stitched-test-html",
@@ -181,6 +182,44 @@ def add_common_args(parser, default_output_dir: str, default_checkpoint_name: st
         action="store_false",
     )
     parser.set_defaults(save_stitched_test_html=False)
+    parser.add_argument(
+        "--stitched-ridge-variance",
+        dest="stitched_ridge_variance",
+        action="store_true",
+        help="If set (default when saving stitched HTML via sbatch), overlay Ridge variance-matched "
+        "residual forecast on stitched_test_forecast.html.",
+    )
+    parser.add_argument(
+        "--no-stitched-ridge-variance",
+        dest="stitched_ridge_variance",
+        action="store_false",
+        help="Disable Ridge variance-match overlay on the stitched test HTML.",
+    )
+    parser.set_defaults(stitched_ridge_variance=True)
+    parser.add_argument(
+        "--ridge-residual-lookback",
+        type=int,
+        default=50,
+        help="Residual lookback for stitched Ridge variance-match (default 50).",
+    )
+    parser.add_argument(
+        "--ridge-level-window",
+        type=int,
+        default=21,
+        help="Causal trailing-mean window for Ridge level (default 21).",
+    )
+    parser.add_argument(
+        "--ridge-alpha",
+        type=float,
+        default=1.0,
+        help="Ridge alpha for residual multi-output model (default 1.0).",
+    )
+    parser.add_argument(
+        "--ridge-scale-max",
+        type=float,
+        default=2.0,
+        help="Cap variance-match scale factor on stitched Ridge overlay (default 2.0; <=0 disables).",
+    )
     parser.add_argument(
         "--require-uniform-timestep",
         dest="require_uniform_timestep",
@@ -1388,6 +1427,137 @@ def _plotly_add_band_segments(
         )
 
 
+def _causal_trailing_mean_1d(x: np.ndarray, window: int) -> np.ndarray:
+    x = np.asarray(x, dtype=np.float64).reshape(-1)
+    w = max(1, int(window))
+    out = np.empty_like(x)
+    csum = np.cumsum(x, dtype=np.float64)
+    for i in range(x.size):
+        a = max(0, i - w + 1)
+        total = csum[i] - (csum[a - 1] if a > 0 else 0.0)
+        out[i] = total / float(i - a + 1)
+    return out
+
+
+def _ridge_variance_match_scale(
+    resid_hat: np.ndarray,
+    resid_ctx: np.ndarray,
+    *,
+    match_window: int,
+    scale_max: Optional[float] = 2.0,
+    eps: float = 1e-12,
+) -> np.ndarray:
+    pred = np.asarray(resid_hat, dtype=np.float64).reshape(-1)
+    ctx = np.asarray(resid_ctx, dtype=np.float64).reshape(-1)
+    mw = min(int(match_window), int(ctx.size)) if ctx.size else 0
+    target_std = float(np.std(ctx[-mw:])) if mw else 0.0
+    pred_std = float(np.std(pred)) if pred.size else 0.0
+    if pred.size == 0:
+        return pred
+    if pred_std < eps:
+        if mw == 0 or target_std < eps:
+            return np.zeros_like(pred)
+        template = ctx[-mw:]
+        reps = int(np.ceil(pred.size / template.size))
+        tiled = np.tile(template, reps)[: pred.size]
+        t_std = float(np.std(tiled))
+        scale = (target_std / t_std) if t_std >= eps else 1.0
+        if scale_max is not None and scale_max > 0:
+            scale = min(scale, float(scale_max))
+        return tiled * scale
+    scale = target_std / pred_std
+    if scale_max is not None and scale_max > 0:
+        scale = min(scale, float(scale_max))
+    return pred * scale
+
+
+def compute_ridge_variance_match_preds(
+    train_series: np.ndarray,
+    history_series: np.ndarray,
+    window_starts: np.ndarray,
+    input_len: int,
+    pred_len: int,
+    *,
+    residual_lookback: int = 50,
+    level_window: int = 21,
+    ridge_alpha: float = 1.0,
+    scale_max: Optional[float] = 2.0,
+    max_train_windows: int = 8000,
+) -> Optional[np.ndarray]:
+    """Per test window: level + Ridge residual forecast with variance matching.
+
+    Returns array shape (n_windows, pred_len), or None if Ridge cannot be fit.
+    """
+    try:
+        from sklearn.linear_model import Ridge
+        from sklearn.multioutput import MultiOutputRegressor
+    except ImportError as exc:
+        print(f"stitched Ridge variance-match: skipping ({exc}); pip install scikit-learn.")
+        return None
+
+    y_tr = np.asarray(train_series, dtype=np.float64).reshape(-1)
+    hist = np.asarray(history_series, dtype=np.float64).reshape(-1)
+    starts = np.asarray(window_starts, dtype=np.int64).reshape(-1)
+    lb = int(max(1, min(residual_lookback, input_len)))
+    pl = int(pred_len)
+    lw = int(max(1, level_window))
+
+    level_tr = _causal_trailing_mean_1d(y_tr, lw)
+    resid_tr = y_tr - level_tr
+    n = resid_tr.size
+    if n < lb + pl + 20:
+        print("stitched Ridge variance-match: train series too short; skip.")
+        return None
+
+    xs, ys = [], []
+    for i in range(lb, n - pl + 1):
+        xs.append(resid_tr[i - lb : i])
+        ys.append(resid_tr[i : i + pl])
+    X = np.asarray(xs, dtype=np.float64)
+    Y = np.asarray(ys, dtype=np.float64)
+    if X.shape[0] > max_train_windows:
+        idx = np.linspace(0, X.shape[0] - 1, max_train_windows).astype(int)
+        X, Y = X[idx], Y[idx]
+    if X.shape[0] < 20:
+        print("stitched Ridge variance-match: not enough residual windows; skip.")
+        return None
+
+    model = MultiOutputRegressor(Ridge(alpha=float(ridge_alpha), random_state=0))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        model.fit(X, Y)
+
+    out = np.full((starts.size, pl), np.nan, dtype=np.float64)
+    n_ok = 0
+    for wi, si in enumerate(starts.tolist()):
+        si = int(si)
+        if si < 0 or si + input_len > hist.size:
+            continue
+        ctx = hist[si : si + input_len]
+        level_ctx = _causal_trailing_mean_1d(ctx, lw)
+        resid_ctx = ctx - level_ctx
+        if resid_ctx.size < lb:
+            continue
+        x_inf = resid_ctx[-lb:].reshape(1, -1)
+        resid_hat = np.asarray(model.predict(x_inf), dtype=np.float64).reshape(-1)
+        resid_scaled = _ridge_variance_match_scale(
+            resid_hat, resid_ctx, match_window=pl, scale_max=scale_max
+        )
+        level_hat = np.full(pl, float(level_ctx[-1]), dtype=np.float64)
+        out[wi, :] = level_hat + resid_scaled
+        n_ok += 1
+
+    if n_ok == 0:
+        print("stitched Ridge variance-match: no valid windows; skip.")
+        return None
+    print(
+        f"stitched Ridge variance-match: fit on {X.shape[0]} residual windows; "
+        f"predicted {n_ok}/{starts.size} test windows "
+        f"(lookback={lb}, level_window={lw}, alpha={ridge_alpha:g}, scale_max={scale_max})."
+    )
+    return out
+
+
 def save_stitched_test_forecast_html(
     html_path: str,
     timestamps: pd.Series,
@@ -1404,6 +1574,7 @@ def save_stitched_test_forecast_html(
     forecast_quantiles: Optional[list] = None,
     prediction_interval_label: str = "Quantile band (low–high)",
     max_consecutive_gap_seconds: Optional[float] = None,
+    ridge_preds_raw: Optional[np.ndarray] = None,
 ) -> Optional[str]:
     """One interactive HTML: first window input (actual) + stitched test horizons on real time axis."""
     try:
@@ -1435,6 +1606,11 @@ def save_stitched_test_forecast_html(
     x_in = ts_all.iloc[row0 : row0 + input_len]
     y_in = history[row0 : row0 + input_len]
 
+    has_ridge = (
+        ridge_preds_raw is not None
+        and np.asarray(ridge_preds_raw).shape[:2] == (n_windows, pred_len)
+    )
+
     rows = []
     for w in range(n_windows):
         si = int(starts[w])
@@ -1446,6 +1622,7 @@ def save_stitched_test_forecast_html(
                 "ts": ts_all.iloc[ri],
                 "actual": float(targets_raw[w, h]),
                 "pred": float(preds_raw[w, h]),
+                "ridge": float(ridge_preds_raw[w, h]) if has_ridge else float("nan"),
                 "lo": float("nan"),
                 "hi": float("nan"),
             }
@@ -1469,6 +1646,7 @@ def save_stitched_test_forecast_html(
     xf = fd["ts"].tolist()
     ya = fd["actual"].astype(float).tolist()
     yp = fd["pred"].astype(float).tolist()
+    yr = fd["ridge"].astype(float).tolist()
     y_lo = fd["lo"].astype(float).tolist()
     y_hi = fd["hi"].astype(float).tolist()
     has_band = bool(
@@ -1478,6 +1656,7 @@ def save_stitched_test_forecast_html(
         and np.any(np.isfinite(np.asarray(y_lo)))
         and np.any(np.isfinite(np.asarray(y_hi)))
     )
+    show_ridge = bool(has_ridge and np.any(np.isfinite(np.asarray(yr))))
 
     gap_thr = _stitched_plot_gap_threshold(
         x_in if len(x_in) >= 2 else fd["ts"],
@@ -1486,6 +1665,7 @@ def save_stitched_test_forecast_html(
     in_segments = _split_xy_at_time_gaps(x_in.tolist(), y_in.tolist(), gap_thr)
     actual_segments = _split_xy_at_time_gaps(xf, ya, gap_thr)
     pred_segments = _split_xy_at_time_gaps(xf, yp, gap_thr)
+    ridge_segments = _split_xy_at_time_gaps(xf, yr, gap_thr) if show_ridge else []
     band_segments: list[tuple[list, list, list]] = []
     if has_band:
         lo_parts = _split_xy_at_time_gaps(xf, y_lo, gap_thr)
@@ -1524,8 +1704,17 @@ def save_stitched_test_forecast_html(
         name="Predicted (median)",
         line=dict(color="#ff7f0e", width=1.15),
     )
+    if show_ridge:
+        _plotly_add_line_segments(
+            fig,
+            ridge_segments,
+            name="Ridge variance-match (scale capped)",
+            line=dict(color="#d62728", width=1.25),
+        )
 
     subtitle = _forecast_smoothing_caption(pred_smoothing_window)
+    if show_ridge:
+        subtitle += " · Ridge variance-match (scale capped) overlay on"
     _gap_h = gap_thr.total_seconds() / 3600.0
     _gap_rule = (
         f"max consecutive TIMESTAMP gap ({max_consecutive_gap_seconds:g}s)"
@@ -2700,6 +2889,11 @@ def run_sweep(
         "target_smoothing_window": target_smooth_stored,
         "save_window_plots": args.save_window_plots,
         "save_stitched_test_html": bool(args.save_stitched_test_html),
+        "stitched_ridge_variance": bool(getattr(args, "stitched_ridge_variance", True)),
+        "ridge_residual_lookback": int(getattr(args, "ridge_residual_lookback", 50)),
+        "ridge_level_window": int(getattr(args, "ridge_level_window", 21)),
+        "ridge_alpha": float(getattr(args, "ridge_alpha", 1.0)),
+        "ridge_scale_max": float(getattr(args, "ridge_scale_max", 2.0)),
         "rolling_window_artifact_limit": args.rolling_window_artifact_limit,
         "require_uniform_timestep": bool(args.require_uniform_timestep),
         "uniform_step_seconds": float(args.uniform_step_seconds),
@@ -2986,6 +3180,35 @@ def run_sweep(
 
     stitched_html_path = None
     if args.save_stitched_test_html:
+        ridge_preds = None
+        if getattr(args, "stitched_ridge_variance", True):
+            if train_series is not None:
+                ridge_train = train_series
+            elif tv_series is not None:
+                _te = int(len(tv_series) * (1.0 - float(args.val_ratio)))
+                ridge_train = tv_series[: max(_te, 1)]
+            else:
+                # Fallback: use test rows before the first window (weaker, but still no future leakage).
+                _cut = int(starts[0]) if len(starts) else 0
+                ridge_train = test_series[: max(_cut, best_input_len + best_pred_len)]
+                print(
+                    "stitched Ridge: no separate train CSV; using pre-first-window test prefix as train proxy."
+                )
+            ridge_preds = compute_ridge_variance_match_preds(
+                ridge_train,
+                rolling_input_hist,
+                starts,
+                best_input_len,
+                best_pred_len,
+                residual_lookback=int(getattr(args, "ridge_residual_lookback", 50)),
+                level_window=int(getattr(args, "ridge_level_window", 21)),
+                ridge_alpha=float(getattr(args, "ridge_alpha", 1.0)),
+                scale_max=(
+                    None
+                    if float(getattr(args, "ridge_scale_max", 2.0)) <= 0
+                    else float(getattr(args, "ridge_scale_max", 2.0))
+                ),
+            )
         stitched_html_path = save_stitched_test_forecast_html(
             html_path=os.path.join(rolling_windows_dir, "stitched_test_forecast.html"),
             timestamps=df_test["TIMESTAMP"],
@@ -3002,6 +3225,7 @@ def run_sweep(
             forecast_quantiles=_roll_fq,
             prediction_interval_label=prediction_interval_band_label(_roll_fq),
             max_consecutive_gap_seconds=args.max_consecutive_timestamp_gap_seconds,
+            ridge_preds_raw=ridge_preds,
         )
 
     save_plot(

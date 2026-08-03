@@ -171,12 +171,16 @@ def apply_residual_variance_match(
     resid_ctx: np.ndarray,
     *,
     match_window: Optional[int] = None,
+    scale_max: Optional[float] = 2.0,
     eps: float = 1e-12,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Rescale Ridge residual forecast so its std matches recent residual std.
 
     Keeps the shape/sign pattern from Ridge, but prevents long-horizon damping
     from collapsing residual amplitude toward 0.
+
+    ``scale_max`` caps the inflation factor (option 1) to avoid first-step spikes
+    when Ridge residuals are too quiet vs history.
     """
     pred = np.asarray(resid_hat, dtype=np.float64).reshape(-1)
     ctx = np.asarray(resid_ctx, dtype=np.float64).reshape(-1)
@@ -185,44 +189,49 @@ def apply_residual_variance_match(
     match_window = min(int(match_window), int(ctx.size)) if ctx.size else 0
     target_std = float(np.std(ctx[-match_window:])) if match_window else 0.0
     pred_std = float(np.std(pred)) if pred.size else 0.0
+    scale_uncapped = 1.0
+    scale_capped = False
 
     if pred.size == 0:
         scaled = pred.copy()
         scale = 1.0
+        method = "variance_match_empty"
     elif pred_std < eps:
-        # Degenerate flat prediction: fall back to recent residual replay amplitude.
-        # Use standardized recent residuals tiled to horizon length.
         if match_window == 0 or target_std < eps:
             scaled = np.zeros_like(pred)
             scale = 0.0
+            method = "variance_match_degenerate_zero"
         else:
             template = ctx[-match_window:]
             reps = int(np.ceil(pred.size / template.size))
             tiled = np.tile(template, reps)[: pred.size]
             t_std = float(np.std(tiled))
-            scale = (target_std / t_std) if t_std >= eps else 1.0
+            scale_uncapped = (target_std / t_std) if t_std >= eps else 1.0
+            scale = float(scale_uncapped)
+            if scale_max is not None and scale_max > 0 and scale > float(scale_max):
+                scale = float(scale_max)
+                scale_capped = True
             scaled = tiled * scale
-            # Mark that we could not use Ridge shape.
-            return scaled.astype(np.float64), {
-                "enabled": True,
-                "method": "variance_match_fallback_tile_recent",
-                "target_std": _json_float(target_std),
-                "pred_std_before": _json_float(pred_std),
-                "pred_std_after": _json_float(float(np.std(scaled))),
-                "scale": _json_float(float(scale)),
-                "match_window": int(match_window),
-            }
+            method = "variance_match_fallback_tile_recent"
     else:
-        scale = target_std / pred_std
+        scale_uncapped = target_std / pred_std
+        scale = float(scale_uncapped)
+        if scale_max is not None and scale_max > 0 and scale > float(scale_max):
+            scale = float(scale_max)
+            scale_capped = True
         scaled = pred * scale
+        method = "variance_match_scale_ridge"
 
     return scaled.astype(np.float64), {
         "enabled": True,
-        "method": "variance_match_scale_ridge",
+        "method": method,
         "target_std": _json_float(target_std),
         "pred_std_before": _json_float(pred_std),
-        "pred_std_after": _json_float(float(np.std(scaled))),
+        "pred_std_after": _json_float(float(np.std(scaled))) if scaled.size else None,
+        "scale_uncapped": _json_float(float(scale_uncapped)),
         "scale": _json_float(float(scale)),
+        "scale_max": _json_float(float(scale_max)) if scale_max is not None else None,
+        "scale_capped": bool(scale_capped),
         "match_window": int(match_window),
     }
 
@@ -238,6 +247,7 @@ def run_one_target(
     ridge_alpha: float,
     residual_style: str = "scale",
     variance_match_window: Optional[int] = None,
+    scale_max: Optional[float] = 2.0,
 ) -> Dict[str, Any]:
     y = np.asarray(series, dtype=np.float64).reshape(-1)
     n = int(y.size)
@@ -281,6 +291,7 @@ def run_one_target(
             resid_hat_raw,
             resid_ctx,
             match_window=variance_match_window or pred_len,
+            scale_max=scale_max,
         )
     else:
         resid_hat = resid_hat_raw
@@ -478,6 +489,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="History window for target residual std (default: pred_len).",
     )
+    p.add_argument(
+        "--ridge-scale-max",
+        type=float,
+        default=2.0,
+        help="Cap variance-match scale factor (default 2.0; <=0 disables cap).",
+    )
     p.add_argument("--targets", "-t", nargs="+", default=None)
     p.add_argument("--plots", action="store_true")
     return p.parse_args()
@@ -520,6 +537,7 @@ def main() -> None:
             ridge_alpha=args.ridge_alpha,
             residual_style=args.residual_style,
             variance_match_window=args.variance_match_window,
+            scale_max=(None if args.ridge_scale_max is not None and args.ridge_scale_max <= 0 else args.ridge_scale_max),
         )
         m = result["metrics"]
         vm = m.get("variance_match") or {}

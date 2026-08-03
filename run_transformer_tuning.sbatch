@@ -71,28 +71,36 @@ else
 fi
 
 # Stitched full-test interactive HTML (Plotly) under rolling_window_forecasts/stitched_test_forecast.html:
-# first window's actual input, then all test horizons on real timestamps (median, band, actual).
-# Requires plotly on the compute node:  pip install plotly
-# Disable: sbatch --export=ALL,SAVE_STITCHED_TEST_HTML=0 run_transformer_tuning.sbatch
+# Shows: input | actual | transformer median | quantile uncertainty band | Ridge variance-match (scale capped).
+# Requires plotly + scikit-learn on the compute node.
+# Disable HTML: sbatch --export=ALL,SAVE_STITCHED_TEST_HTML=0 ...
+# Disable Ridge overlay only: sbatch --export=ALL,STITCHED_RIDGE_VARIANCE=0 ...
 SAVE_STITCHED_TEST_HTML=${SAVE_STITCHED_TEST_HTML:-1}
+STITCHED_RIDGE_VARIANCE=${STITCHED_RIDGE_VARIANCE:-1}
+RIDGE_SCALE_MAX=${RIDGE_SCALE_MAX:-2.0}
 STITCH_HTML_FLAGS=()
 if [ "${SAVE_STITCHED_TEST_HTML}" != "0" ] && [ "${SAVE_STITCHED_TEST_HTML}" != "no" ]; then
   STITCH_HTML_FLAGS=(--save-stitched-test-html)
-  echo "Stitched test HTML: on (SAVE_STITCHED_TEST_HTML=${SAVE_STITCHED_TEST_HTML})."
+  if [ "${STITCHED_RIDGE_VARIANCE}" = "0" ] || [ "${STITCHED_RIDGE_VARIANCE}" = "no" ]; then
+    STITCH_HTML_FLAGS+=(--no-stitched-ridge-variance)
+    echo "Stitched test HTML: on; Ridge variance-match overlay: off."
+  else
+    STITCH_HTML_FLAGS+=(--stitched-ridge-variance --ridge-scale-max "${RIDGE_SCALE_MAX}")
+    echo "Stitched test HTML: on; Ridge variance-match overlay: on (scale_max=${RIDGE_SCALE_MAX})."
+  fi
 else
   echo "Stitched test HTML: off."
 fi
 
-# Pre-split causal smoothing on --value-column: trailing MA on each train/val/test CSV after chronological split (no centered MA).
-# Default OFF (1) so the transformer sees raw signals. Restore old behavior with TARGET_SMOOTHING_WINDOW=150.
-# Example: sbatch --export=ALL,TARGET_SMOOTHING_WINDOW=150 run_transformer_tuning.sbatch
+# Pre-split causal smoothing on --value-column.
+# Default OFF: TARGET_SMOOTHING_WINDOW=1 → raw signals into the transformer (no trailing MA).
+# Restore old smoothed inputs: sbatch --export=ALL,TARGET_SMOOTHING_WINDOW=150 ...
 TARGET_SMOOTHING_WINDOW=${TARGET_SMOOTHING_WINDOW:-1}
-TARGET_SMOOTH_FLAGS=()
+TARGET_SMOOTH_FLAGS=(--target-smoothing-window "${TARGET_SMOOTHING_WINDOW}")
 if [ "${TARGET_SMOOTHING_WINDOW}" -gt 1 ] 2>/dev/null; then
-  TARGET_SMOOTH_FLAGS=(--target-smoothing-window "${TARGET_SMOOTHING_WINDOW}")
-  echo "Pre-split target smoothing: window=${TARGET_SMOOTHING_WINDOW} (causal trailing MA per CSV after split)."
+  echo "Pre-split target smoothing: ON window=${TARGET_SMOOTHING_WINDOW} (causal trailing MA)."
 else
-  echo "Pre-split target smoothing: off (TARGET_SMOOTHING_WINDOW=${TARGET_SMOOTHING_WINDOW})."
+  echo "Pre-split target smoothing: OFF (raw inputs; TARGET_SMOOTHING_WINDOW=${TARGET_SMOOTHING_WINDOW})."
 fi
 
 # Input feature selection. Two ways to override at submit time:

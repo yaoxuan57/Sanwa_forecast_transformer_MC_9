@@ -291,6 +291,7 @@ def ridge_variance_match_forecast(
     residual_lookback: int,
     level_window: int,
     ridge_alpha: float,
+    scale_max: Optional[float] = 2.0,
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
     level_train = causal_trailing_mean(y_train, level_window)
     resid_train = y_train - level_train
@@ -301,7 +302,12 @@ def ridge_variance_match_forecast(
     resid_ctx = y_ctx - level_ctx
     x = resid_ctx[-residual_lookback:].reshape(1, -1)
     resid_raw = np.asarray(model.predict(x), dtype=np.float64).reshape(-1)
-    resid_scaled, vm = apply_residual_variance_match(resid_raw, resid_ctx, match_window=pred_len)
+    resid_scaled, vm = apply_residual_variance_match(
+        resid_raw,
+        resid_ctx,
+        match_window=pred_len,
+        scale_max=scale_max,
+    )
     level_hat = forecast_level(level_ctx, pred_len)
     y_hat = level_hat + resid_scaled
     meta = {
@@ -323,6 +329,7 @@ def save_compare_plot(
     *,
     input_len: int,
     pred_len: int,
+    scale_max: Optional[float] = 2.0,
 ) -> Path:
     import plotly.graph_objects as go
 
@@ -362,14 +369,15 @@ def save_compare_plot(
         go.Scatter(
             x=x_fore,
             y=list(ridge_pred),
-            name="Ridge variance-match",
+            name="Ridge variance-match (scale capped)",
             line=dict(color="#d62728", width=2.2),
         )
     )
+    cap_txt = f", scale_max={scale_max:g}" if scale_max is not None and scale_max > 0 else ", scale uncapped"
     fig.update_layout(
         title=(
             f"{target} — transformer vs actual vs Ridge variance-match "
-            f"(raw, input={input_len}, pred={pred_len})"
+            f"(raw, input={input_len}, pred={pred_len}{cap_txt})"
         ),
         template="plotly_white",
         height=560,
@@ -406,6 +414,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--level-window", type=int, default=21)
     p.add_argument("--ridge-alpha", type=float, default=1.0)
     p.add_argument(
+        "--ridge-scale-max",
+        type=float,
+        default=2.0,
+        help="Cap variance-match scale (default 2.0; <=0 disables cap).",
+    )
+    p.add_argument(
         "--forecast-quantiles",
         nargs="+",
         type=float,
@@ -433,7 +447,8 @@ def main() -> None:
     fq = None if args.no_quantiles else list(args.forecast_quantiles)
     print(
         f"Compare setup: raw signals | input={args.input_len} pred={args.pred_len} | "
-        f"device={device} | residual_style=scale"
+        f"device={device} | residual_style=scale | ridge_scale_max={args.ridge_scale_max}",
+        flush=True,
     )
 
     summaries: List[Dict[str, Any]] = []
@@ -527,15 +542,19 @@ def main() -> None:
             residual_lookback=min(args.residual_lookback, input_len),
             level_window=args.level_window,
             ridge_alpha=args.ridge_alpha,
+            scale_max=(None if args.ridge_scale_max is not None and args.ridge_scale_max <= 0 else args.ridge_scale_max),
         )
 
         mae_tf = float(np.mean(np.abs(actual - tf_pred)))
         mae_ridge = float(np.mean(np.abs(actual - ridge_pred)))
-        print(f"MAE transformer={mae_tf:.5g} | MAE ridge-variance={mae_ridge:.5g}")
+        print(f"MAE transformer={mae_tf:.5g} | MAE ridge-variance={mae_ridge:.5g}", flush=True)
+        vm = ridge_meta.get("variance_match") or {}
         print(
             f"Ridge residual std before={ridge_meta['residual_pred_std_before']} "
             f"after={ridge_meta['residual_pred_std_after']} "
-            f"scale={ridge_meta['variance_match'].get('scale')}"
+            f"scale={vm.get('scale')} uncapped={vm.get('scale_uncapped')} "
+            f"capped={vm.get('scale_capped')}",
+            flush=True,
         )
 
         plot_path = None
@@ -549,6 +568,7 @@ def main() -> None:
                 actual.tolist(),
                 input_len=input_len,
                 pred_len=pred_len,
+                scale_max=(None if args.ridge_scale_max is not None and args.ridge_scale_max <= 0 else args.ridge_scale_max),
             )
             print(f"Plot: {plot_path}")
 
