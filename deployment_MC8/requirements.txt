@@ -1,4 +1,5 @@
 plotly>=5.18
+scikit-learn>=1.2
 numpy>=1.23
 pandas>=2.0
 torch>=2.0

@@ -29,9 +29,10 @@ from forecast_sweep_common import (
     parse_timestamp_series,
     smooth_target_series_1d,
 )
+from ridge_variance_match import forecast_ridge_variance_match
 
-# Matches run_transformer_tuning.sbatch defaults when best_config.json is not bundled.
-DEFAULT_TARGET_SMOOTHING_WINDOW = 150
+# Matches raw-input transformer training (run_transformer_tuning.sbatch TARGET_SMOOTHING_WINDOW=1).
+DEFAULT_TARGET_SMOOTHING_WINDOW = 1
 DEFAULT_MAX_GAP_SECONDS = 300.0
 # Central training band: mean ± z·std ≈ 99% of data if roughly normal (P0.5–P99.5 → z≈2.576).
 TRAINING_RANGE_COVERAGE_PCT = 99
@@ -40,6 +41,11 @@ TRAINING_RANGE_Z = 2.576
 FLUCTUATION_CLAMP_P05_P95_Z = 1.645
 FLUCTUATION_CLAMP_LOW_PCT = 5
 FLUCTUATION_CLAMP_HIGH_PCT = 95
+# Ridge overlay defaults (match sbatch stitched red-line series).
+DEFAULT_RIDGE_RESIDUAL_LOOKBACK = 50
+DEFAULT_RIDGE_LEVEL_WINDOW = 21
+DEFAULT_RIDGE_ALPHA = 1.0
+DEFAULT_RIDGE_SCALE_MAX = 2.0
 
 
 def quantile_band_indices(forecast_quantiles: Sequence[float]) -> Tuple[int, int]:
@@ -128,7 +134,84 @@ def resolve_model_paths(
 
 
 def infer_value_column_from_checkpoint(ckpt_path: Path) -> str:
-    return ckpt_path.stem
+    """Map checkpoint filename stem to CSV column (strip trailing _vN version suffix)."""
+    stem = ckpt_path.stem
+    if "_v" in stem:
+        base, maybe_ver = stem.rsplit("_v", 1)
+        if maybe_ver.isdigit() and base:
+            return base
+    return stem
+
+
+def resolve_value_column_name(name: Optional[str]) -> Optional[str]:
+    if name is None:
+        return None
+    s = str(name).strip()
+    if "_v" in s:
+        base, maybe_ver = s.rsplit("_v", 1)
+        if maybe_ver.isdigit() and base:
+            return base
+    return s
+
+
+def load_ridge_train_series(
+    value_column: str,
+    *,
+    reference_train_csv: Optional[Path],
+    best_config: Dict[str, Any],
+    deploy_full_target: np.ndarray,
+    input_len: int,
+) -> Tuple[Optional[np.ndarray], str]:
+    """History used to fit Ridge residuals.
+
+    Preference:
+      1) --reference-train-csv / best_config / auto repo history (long)
+      2) full deploy series (allows Ridge with only ~100–150 live rows)
+      3) prefix before context (legacy)
+    Fitting on the live series (incl. the input window) does not leak future
+    labels — residual windows end at or before the latest observed timestamp.
+    """
+    candidates: List[Tuple[str, Optional[Path]]] = [
+        ("reference_train_csv", Path(reference_train_csv) if reference_train_csv else None),
+    ]
+    tc = best_config.get("train_csv")
+    if tc:
+        candidates.append(("best_config.train_csv", Path(str(tc))))
+    repo_root = DEPLOY_ROOT.parent
+    for rel in (
+        Path("data") / "100T-9_History_Data_YX.csv",
+        Path("data") / "machine_parameters_from_16Jun2026_MC8_golden.csv",
+        Path("data") / "machine_parameters_from_16Jun2026_MC9_golden.csv",
+    ):
+        candidates.append((f"auto:{rel.as_posix()}", repo_root / rel))
+
+    for label, path in candidates:
+        if path is None:
+            continue
+        path = path.expanduser().resolve()
+        if not path.is_file():
+            continue
+        try:
+            df = pd.read_csv(path)
+        except Exception:
+            continue
+        if value_column not in df.columns:
+            continue
+        series = df[value_column].to_numpy(dtype=np.float64)
+        series = series[np.isfinite(series)]
+        if series.size >= 200:
+            return series, f"{label}:{path}"
+
+    full = np.asarray(deploy_full_target, dtype=np.float64).reshape(-1)
+    full = full[np.isfinite(full)]
+    # Enough for lookback~50 + pred_len~50 with auto-shrink, or exact 100-point window.
+    if full.size >= 100:
+        return full, "deploy_file_full"
+    if full.size > input_len:
+        return full[:-input_len], "deploy_file_prefix_before_context"
+    if full.size >= 52:
+        return full, "deploy_file_full_short"
+    return None, "unavailable"
 
 
 def default_config_from_checkpoint(
@@ -423,17 +506,18 @@ def save_deploy_forecast_plot(
     path: Path,
     target_column: str,
     input_raw: np.ndarray,
-    input_smoothed: np.ndarray,
-    pred_smoothed: np.ndarray,
-    pred_fluctuated: np.ndarray,
-    residual_template: np.ndarray,
+    pred_median: np.ndarray,
+    pred_ridge: Optional[np.ndarray] = None,
+    input_smoothed: Optional[np.ndarray] = None,
+    pred_fluctuated: Optional[np.ndarray] = None,
+    residual_template: Optional[np.ndarray] = None,
     output_q05: Optional[np.ndarray] = None,
     output_q95: Optional[np.ndarray] = None,
     train_mean: Optional[float] = None,
     train_std: Optional[float] = None,
     clamp_z: float = FLUCTUATION_CLAMP_P05_P95_Z,
 ) -> Path:
-    """Interactive HTML (Plotly): input raw/smoothed + forecast smoothed/fluctuated; residuals below."""
+    """Interactive HTML: input + median + quantile band + Ridge (red line)."""
     try:
         import plotly.graph_objects as go
         from plotly.subplots import make_subplots
@@ -448,35 +532,72 @@ def save_deploy_forecast_plot(
     path.parent.mkdir(parents=True, exist_ok=True)
 
     in_raw = np.asarray(input_raw, dtype=np.float64).reshape(-1)
-    in_sm = np.asarray(input_smoothed, dtype=np.float64).reshape(-1)
-    p_sm = np.asarray(pred_smoothed, dtype=np.float64).reshape(-1)
-    p_fl = np.asarray(pred_fluctuated, dtype=np.float64).reshape(-1)
-    res = np.asarray(residual_template, dtype=np.float64).reshape(-1)
+    p_med = np.asarray(pred_median, dtype=np.float64).reshape(-1)
+    p_ridge = (
+        np.asarray(pred_ridge, dtype=np.float64).reshape(-1) if pred_ridge is not None else None
+    )
+    in_sm = (
+        np.asarray(input_smoothed, dtype=np.float64).reshape(-1)
+        if input_smoothed is not None
+        else None
+    )
+    p_fl = (
+        np.asarray(pred_fluctuated, dtype=np.float64).reshape(-1)
+        if pred_fluctuated is not None
+        else None
+    )
+    res = (
+        np.asarray(residual_template, dtype=np.float64).reshape(-1)
+        if residual_template is not None
+        else None
+    )
 
     n_in = int(in_raw.size)
-    n_pred = int(p_sm.size)
+    n_pred = int(p_med.size)
     x_in = np.arange(n_in, dtype=np.float64)
     x_fore = np.arange(n_in, n_in + n_pred, dtype=np.float64)
     boundary = float(n_in - 0.5)
 
+    show_smoothed_input = (
+        in_sm is not None
+        and in_sm.size == in_raw.size
+        and float(np.max(np.abs(in_sm - in_raw))) > 1e-9
+    )
+    show_residual_panel = (
+        res is not None and res.size > 0 and float(np.std(res)) > 1e-12
+    )
+    show_legacy_fluctuated = (
+        p_fl is not None
+        and p_ridge is not None
+        and float(np.max(np.abs(p_fl - p_ridge))) > 1e-9
+    ) or (p_fl is not None and p_ridge is None)
+
+    n_rows = 2 if show_residual_panel else 1
     fig = make_subplots(
-        rows=2,
+        rows=n_rows,
         cols=1,
         shared_xaxes=False,
-        row_heights=[0.68, 0.32],
-        vertical_spacing=0.12,
+        row_heights=[0.72, 0.28] if n_rows == 2 else [1.0],
+        vertical_spacing=0.12 if n_rows == 2 else 0.0,
         subplot_titles=(
-            f"{target_column} — deploy input + forecast (smoothed vs fluctuated)",
-            "Input fluctuation template applied to forecast",
+            (
+                f"{target_column} — deploy input + forecast "
+                f"(median + Ridge variance-match)",
+                "Legacy residual template (raw − smoothed)",
+            )
+            if n_rows == 2
+            else (
+                f"{target_column} — deploy input + forecast "
+                f"(median + Ridge variance-match)",
+            )
         ),
     )
 
-    # Forecast uncertainty band (model q05–q95 per step) or flat training fallback.
     if output_q05 is not None and output_q95 is not None and n_pred:
         q05 = np.asarray(output_q05, dtype=np.float64).reshape(-1)[:n_pred]
         q95 = np.asarray(output_q95, dtype=np.float64).reshape(-1)[:n_pred]
         band_label = (
-            f"Output q05–q95 "
+            f"~90% nominal band (q0.05–q0.95) "
             f"[{float(q05.min()):.4g}, {float(q95.max()):.4g}]"
         )
         fig.add_trace(
@@ -484,33 +605,11 @@ def save_deploy_forecast_plot(
                 x=np.concatenate([x_fore, x_fore[::-1]]),
                 y=np.concatenate([q95, q05[::-1]]),
                 fill="toself",
-                fillcolor="rgba(180,180,180,0.25)",
+                fillcolor="rgba(255, 165, 0, 0.22)",
                 line=dict(width=0),
                 name=band_label,
                 hoverinfo="skip",
                 showlegend=True,
-            ),
-            row=1,
-            col=1,
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=x_fore,
-                y=q05,
-                mode="lines",
-                name="Forecast q05",
-                line=dict(color="#aaaaaa", width=1, dash="dot"),
-            ),
-            row=1,
-            col=1,
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=x_fore,
-                y=q95,
-                mode="lines",
-                name="Forecast q95",
-                line=dict(color="#aaaaaa", width=1, dash="dot"),
             ),
             row=1,
             col=1,
@@ -533,85 +632,101 @@ def save_deploy_forecast_plot(
             row=1,
             col=1,
         )
-    fig.add_vline(
-        x=boundary,
-        line_dash="dash",
-        line_color="gray",
-        row=1,
-        col=1,
-    )
+
+    fig.add_vline(x=boundary, line_dash="dash", line_color="gray", row=1, col=1)
     fig.add_trace(
         go.Scatter(
             x=x_in,
             y=in_raw,
             mode="lines",
-            name="Input raw",
-            line=dict(color="#777777", width=1.2),
+            name=f"{target_column} — input",
+            line=dict(color="rgba(90, 90, 90, 0.95)", width=1.2),
         ),
         row=1,
         col=1,
     )
-    fig.add_trace(
-        go.Scatter(
-            x=x_in,
-            y=in_sm,
-            mode="lines",
-            name="Input smoothed",
-            line=dict(color="#1f77b4", width=2),
-        ),
-        row=1,
-        col=1,
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=x_fore,
-            y=p_sm,
-            mode="lines",
-            name="Forecast smoothed",
-            line=dict(color="#ff7f0e", width=2, dash="dash"),
-        ),
-        row=1,
-        col=1,
-    )
+    if show_smoothed_input:
+        fig.add_trace(
+            go.Scatter(
+                x=x_in,
+                y=in_sm,
+                mode="lines",
+                name="Input smoothed",
+                line=dict(color="#1f77b4", width=1.5),
+            ),
+            row=1,
+            col=1,
+        )
     fig.add_trace(
         go.Scatter(
             x=x_fore,
-            y=p_fl,
+            y=p_med,
             mode="lines",
-            name="Forecast fluctuated (clamped)",
-            line=dict(color="#d62728", width=2.4),
+            name="Predicted (median)",
+            line=dict(color="#ff7f0e", width=2.0, dash="dash"),
         ),
         row=1,
         col=1,
     )
+    if p_ridge is not None:
+        fig.add_trace(
+            go.Scatter(
+                x=x_fore,
+                y=p_ridge,
+                mode="lines",
+                name="Ridge variance-match (scale capped)",
+                line=dict(color="#d62728", width=2.2),
+            ),
+            row=1,
+            col=1,
+        )
+    if show_legacy_fluctuated:
+        fig.add_trace(
+            go.Scatter(
+                x=x_fore,
+                y=p_fl,
+                mode="lines",
+                name="Forecast fluctuated (legacy)",
+                line=dict(color="#9467bd", width=1.4, dash="dot"),
+            ),
+            row=1,
+            col=1,
+        )
 
-    fig.add_hline(y=0.0, line_color="gray", line_width=1, row=2, col=1)
-    fig.add_trace(
-        go.Scatter(
-            x=x_fore[: len(res)],
-            y=res[:n_pred],
-            mode="lines+markers",
-            name="Memorized residual (raw − smoothed)",
-            line=dict(color="#2ca02c", width=1.6),
-            marker=dict(size=4),
-        ),
-        row=2,
-        col=1,
-    )
+    if show_residual_panel and res is not None:
+        fig.add_hline(y=0.0, line_color="gray", line_width=1, row=2, col=1)
+        fig.add_trace(
+            go.Scatter(
+                x=x_fore[: len(res)],
+                y=res[:n_pred],
+                mode="lines+markers",
+                name="Memorized residual (raw − smoothed)",
+                line=dict(color="#2ca02c", width=1.6),
+                marker=dict(size=4),
+            ),
+            row=2,
+            col=1,
+        )
+        fig.update_yaxes(title_text="residual", row=2, col=1)
+        fig.update_xaxes(
+            title_text="Step index (0 … input_len-1 = input | input_len … = forecast)",
+            row=2,
+            col=1,
+        )
+    else:
+        fig.update_xaxes(
+            title_text="Step index (0 … input_len-1 = input | input_len … = forecast)",
+            row=1,
+            col=1,
+        )
 
     fig.update_yaxes(title_text=target_column, row=1, col=1)
-    fig.update_yaxes(title_text="residual", row=2, col=1)
-    fig.update_xaxes(
-        title_text="Step index (0 … input_len-1 = input | input_len … = forecast)",
-        row=2,
-        col=1,
-    )
     fig.update_layout(
         template="plotly_white",
-        height=720,
+        height=720 if n_rows == 2 else 560,
         width=max(900, min(1400, int(520 + 3.2 * (n_in + n_pred)))),
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
-        margin=dict(l=60, r=30, t=80, b=50),
+        margin=dict(l=60, r=30, t=90, b=50),
         hovermode="x unified",
     )
     fig.write_html(str(path), include_plotlyjs=True, full_html=True)
@@ -821,11 +936,18 @@ def run_inference(
     target_smoothing_window: Optional[int] = None,
     save_plots: bool = False,
     plot_path: Optional[Path] = None,
+    ridge_variance_match: bool = True,
+    ridge_residual_lookback: int = DEFAULT_RIDGE_RESIDUAL_LOOKBACK,
+    ridge_level_window: int = DEFAULT_RIDGE_LEVEL_WINDOW,
+    ridge_alpha: float = DEFAULT_RIDGE_ALPHA,
+    ridge_scale_max: float = DEFAULT_RIDGE_SCALE_MAX,
 ) -> Dict[str, Any]:
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    value_column = resolve_value_column_name(value_column)
     cfg, ckpt, ckpt_path, settings, model_config = load_model_bundle(
         model_dir, checkpoint_name, dev, value_column=value_column
     )
+    settings.value_column = resolve_value_column_name(settings.value_column) or settings.value_column
     if target_smoothing_window is not None:
         settings.target_smoothing_window = max(1, int(target_smoothing_window))
     else:
@@ -836,12 +958,17 @@ def run_inference(
     train_mean = float(ckpt["train_mean"])
     train_std = float(ckpt["train_std"])
 
-    df = load_deploy_frame(
+    df_full = load_deploy_frame(
         data_path,
         timestamp_column_excel=timestamp_column_excel,
     )
-    n_rows_raw = len(df)
-    df = trim_deploy_to_input_rows(df, settings.input_len)
+    n_rows_raw = len(df_full)
+    deploy_full_target = (
+        df_full[settings.value_column].to_numpy(dtype=np.float64)
+        if settings.value_column in df_full.columns
+        else np.asarray([])
+    )
+    df = trim_deploy_to_input_rows(df_full, settings.input_len)
 
     feat_mean, feat_std = compute_feature_norm(
         settings.feature_columns,
@@ -899,80 +1026,96 @@ def run_inference(
         train_std,
         fq,
     )
-    preds_smoothed = pred_row.reshape(1, -1).astype(np.float32)
+    preds_median = pred_row.reshape(1, -1).astype(np.float32)
     targets_raw = None
-    preds_q_smoothed = (
+    preds_q = (
         preds_q_row.reshape(1, len(fq), -1) if preds_q_row is not None and fq else None
     )
 
     if settings.pred_smoothing_window > 1:
         w = settings.pred_smoothing_window
-        preds_smoothed[0] = _smooth_horizon_1d(preds_smoothed[0], w)
-        if preds_q_smoothed is not None:
-            for qi in range(preds_q_smoothed.shape[1]):
-                preds_q_smoothed[0, qi, :] = _smooth_horizon_1d(preds_q_smoothed[0, qi, :], w)
+        preds_median[0] = _smooth_horizon_1d(preds_median[0], w)
+        if preds_q is not None:
+            for qi in range(preds_q.shape[1]):
+                preds_q[0, qi, :] = _smooth_horizon_1d(preds_q[0, qi, :], w)
 
     clamp_low: Optional[np.ndarray] = None
     clamp_high: Optional[np.ndarray] = None
     output_q05: Optional[np.ndarray] = None
     output_q95: Optional[np.ndarray] = None
-    if preds_q_smoothed is not None and fq is not None and len(fq) >= 2:
+    if preds_q is not None and fq is not None and len(fq) >= 2:
         low_i, high_i = quantile_band_indices(fq)
-        clamp_low = preds_q_smoothed[0, low_i, :].astype(np.float64)
-        clamp_high = preds_q_smoothed[0, high_i, :].astype(np.float64)
+        clamp_low = preds_q[0, low_i, :].astype(np.float64)
+        clamp_high = preds_q[0, high_i, :].astype(np.float64)
         output_q05 = clamp_low.copy()
         output_q95 = clamp_high.copy()
 
-    # Re-apply memorized input fluctuations onto smoothed median; clamp to output q05–q95.
+    # Legacy residual-replay path (kept for plots / optional field); JSON "predicted" is median.
     preds_fluctuated, fluctuation_meta = apply_input_fluctuations_to_forecast(
-        preds_smoothed[0],
+        preds_median[0],
         residual_template,
         clamp_low=clamp_low,
         clamp_high=clamp_high,
         train_mean=train_mean if clamp_low is None else None,
         train_std=train_std if clamp_low is None else None,
     )
-    preds_raw = preds_fluctuated.reshape(1, -1)
-
-    preds_q = preds_q_smoothed.copy() if preds_q_smoothed is not None else None
+    preds_fluctuated = preds_fluctuated.reshape(1, -1)
 
     fluctuation_report = {
         **{k: v for k, v in fluctuation.items() if k != "residual_template"},
         "residual_template": residual_template.astype(float).tolist(),
         "apply": fluctuation_meta,
-        "predicted_smoothed_min": _json_float(float(preds_smoothed.min())),
-        "predicted_smoothed_max": _json_float(float(preds_smoothed.max())),
-        "predicted_fluctuated_min": _json_float(float(preds_raw.min())),
-        "predicted_fluctuated_max": _json_float(float(preds_raw.max())),
+        "predicted_median_min": _json_float(float(preds_median.min())),
+        "predicted_median_max": _json_float(float(preds_median.max())),
+        "predicted_fluctuated_min": _json_float(float(preds_fluctuated.min())),
+        "predicted_fluctuated_max": _json_float(float(preds_fluctuated.max())),
     }
-    if fluctuation_meta["n_points_clamped"]:
-        if fluctuation_meta.get("clamp_source") == "output_quantiles":
-            print(
-                f"Fluctuation clamp [{settings.value_column}]: "
-                f"{fluctuation_meta['n_points_clamped']}/{fluctuation_meta['n_points']} "
-                f"points clipped to output q05–q95 "
-                f"[{fluctuation_meta['clamp_low_min']}, {fluctuation_meta['clamp_high_max']}]"
-            )
+
+    ridge_preds = None
+    ridge_report: Optional[Dict[str, Any]] = None
+    if ridge_variance_match:
+        ridge_train, ridge_src = load_ridge_train_series(
+            settings.value_column,
+            reference_train_csv=reference_train_csv,
+            best_config=cfg,
+            deploy_full_target=deploy_full_target,
+            input_len=settings.input_len,
+        )
+        scale_max = None if float(ridge_scale_max) <= 0 else float(ridge_scale_max)
+        if ridge_train is None:
+            ridge_report = {
+                "enabled": False,
+                "error": (
+                    "No long enough history to fit Ridge. Pass --reference-train-csv "
+                    "with the target column (e.g. training history CSV)."
+                ),
+                "source": ridge_src,
+            }
+            print(f"WARNING: Ridge variance-match skipped: {ridge_report['error']}")
         else:
-            print(
-                f"Fluctuation clamp [{settings.value_column}]: "
-                f"{fluctuation_meta['n_points_clamped']}/{fluctuation_meta['n_points']} "
-                f"points clipped to training P5–P95 "
-                f"[{fluctuation_meta['clamp_low']}, {fluctuation_meta['clamp_high']}]"
+            ridge_hat, ridge_meta = forecast_ridge_variance_match(
+                ridge_train,
+                target_raw,
+                pred_len=settings.pred_len,
+                residual_lookback=int(ridge_residual_lookback),
+                level_window=int(ridge_level_window),
+                ridge_alpha=float(ridge_alpha),
+                scale_max=scale_max,
             )
-    else:
-        if fluctuation_meta.get("clamp_source") == "output_quantiles":
-            print(
-                f"Fluctuation applied [{settings.value_column}]: "
-                f"all points within output q05–q95 "
-                f"[{fluctuation_meta['clamp_low_min']}, {fluctuation_meta['clamp_high_max']}]"
-            )
-        else:
-            print(
-                f"Fluctuation applied [{settings.value_column}]: "
-                f"all points within training P5–P95 "
-                f"[{fluctuation_meta['clamp_low']}, {fluctuation_meta['clamp_high']}]"
-            )
+            ridge_report = {**ridge_meta, "source": ridge_src}
+            if ridge_hat is None:
+                print(f"WARNING: Ridge variance-match skipped: {ridge_meta.get('error')}")
+            else:
+                ridge_preds = ridge_hat.reshape(1, -1)
+                vm = ridge_meta.get("variance_match") or {}
+                print(
+                    f"Ridge variance-match OK [{settings.value_column}]: "
+                    f"source={ridge_src} windows={ridge_meta.get('n_train_windows')} "
+                    f"scale={vm.get('scale')} capped={vm.get('scale_capped')}"
+                )
+
+    # predicted = transformer median (matches training orange line).
+    preds_raw = preds_median
 
     forecasts = _build_forecast_records(
         preds_raw,
@@ -983,8 +1126,11 @@ def run_inference(
         settings,
         fq,
         input_range_check=input_range_check,
-        preds_smoothed=preds_smoothed,
+        preds_smoothed=preds_median,
+        preds_fluctuated=preds_fluctuated,
         fluctuation_report=fluctuation_report,
+        ridge_preds=ridge_preds,
+        ridge_report=ridge_report,
     )
 
     plot_paths: List[str] = []
@@ -996,13 +1142,15 @@ def run_inference(
             out_plot = Path(out_plot).expanduser().resolve()
             if out_plot.suffix.lower() != ".html":
                 out_plot = out_plot.with_suffix(".html")
+        # Prefer Ridge red-line in the plot when available.
         saved = save_deploy_forecast_plot(
             path=out_plot,
             target_column=settings.value_column,
             input_raw=target_raw,
+            pred_median=preds_median[0],
+            pred_ridge=(ridge_preds[0] if ridge_preds is not None else None),
             input_smoothed=target_smoothed,
-            pred_smoothed=preds_smoothed[0],
-            pred_fluctuated=preds_raw[0],
+            pred_fluctuated=preds_fluctuated[0],
             residual_template=residual_template,
             output_q05=output_q05,
             output_q95=output_q95,
@@ -1048,6 +1196,7 @@ def run_inference(
                 "feature_std": feat_std.tolist(),
             },
             "input_range_check": input_range_check,
+            "ridge_variance_match": ridge_report,
             "fluctuation_transfer": fluctuation_report,
             "plot_paths": plot_paths,
         },
@@ -1056,6 +1205,7 @@ def run_inference(
             "n_rows_in_file_before_trim": int(n_rows_raw),
             "n_windows": 1,
             "metrics": metrics,
+            "ridge_variance_match_enabled": bool(ridge_preds is not None),
             "input_all_inside_training_range": input_range_check["all_inside_range"],
             "training_range_coverage_percent": TRAINING_RANGE_COVERAGE_PCT,
             "accuracy_warning": input_range_check.get("accuracy_warning"),
@@ -1082,7 +1232,10 @@ def _build_forecast_records(
     forecast_quantiles: Optional[Sequence[float]],
     input_range_check: Optional[Dict[str, Any]] = None,
     preds_smoothed: Optional[np.ndarray] = None,
+    preds_fluctuated: Optional[np.ndarray] = None,
     fluctuation_report: Optional[Dict[str, Any]] = None,
+    ridge_preds: Optional[np.ndarray] = None,
+    ridge_report: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     records: List[Dict[str, Any]] = []
     input_len = settings.input_len
@@ -1100,8 +1253,12 @@ def _build_forecast_records(
                 "step_ahead": h + 1,
                 "predicted": _json_float(preds_raw[wi, h]),
             }
+            if ridge_preds is not None:
+                step["predicted_ridge_variance_match"] = _json_float(ridge_preds[wi, h])
             if preds_smoothed is not None:
                 step["predicted_smoothed"] = _json_float(preds_smoothed[wi, h])
+            if preds_fluctuated is not None:
+                step["predicted_fluctuated"] = _json_float(preds_fluctuated[wi, h])
             if targets_raw is not None:
                 step["actual"] = _json_float(targets_raw[wi, h])
             if preds_q is not None and forecast_quantiles is not None:
@@ -1117,6 +1274,8 @@ def _build_forecast_records(
         }
         if input_range_check is not None:
             rec["input_range_check"] = input_range_check
+        if ridge_report is not None:
+            rec["ridge_variance_match"] = ridge_report
         if fluctuation_report is not None:
             rec["fluctuation_transfer"] = fluctuation_report
         if forecast_quantiles and preds_q is not None:
